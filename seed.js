@@ -43,7 +43,7 @@ const categories = [
 const vendors = [
   {
     id: "v-1",
-    ownerUserId: "user-vendor-1",
+    ownerUserId: null, // Linked to demo vendor account in Phase B2
     name: "Dhaka Tech Hub",
     slug: "dhaka-tech-hub",
     status: "approved",
@@ -60,7 +60,7 @@ const vendors = [
   },
   {
     id: "v-2",
-    ownerUserId: "user-vendor-2",
+    ownerUserId: null,
     name: "Narsingdi Loom & Craft",
     slug: "narsingdi-loom-craft",
     status: "approved",
@@ -89,7 +89,7 @@ const products = [
     stock: 18,
     soldCount: 64,
     rating: 4.8,
-    reviewsCount: 1,
+    reviewsCount: 0,
     status: "published",
     vendorId: "v-1",
     vendor: { id: "v-1", name: "Dhaka Tech Hub", slug: "dhaka-tech-hub" },
@@ -140,7 +140,7 @@ const products = [
     stock: 9,
     soldCount: 53,
     rating: 5.0,
-    reviewsCount: 1,
+    reviewsCount: 0,
     status: "published",
     vendorId: "v-2",
     vendor: {
