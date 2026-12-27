@@ -1,4 +1,6 @@
 import "dotenv/config";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
 import express from "express";
 import cors from "cors";
 import { MongoClient, ServerApiVersion } from "mongodb";
@@ -16,7 +18,26 @@ if (!MONGODB_URI) {
 
 app.use(cors({ origin: NEXT_APP_URL, credentials: true }));
 app.use(express.json({ limit: "8mb" }));
+app.use(helmet());
 
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 250,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "Too many requests. Please try again shortly." },
+});
+
+const checkoutLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000, // 10 minutes
+  max: 15,
+  message: {
+    success: false,
+    message: "Too many order attempts. Please wait a few minutes.",
+  },
+});
+
+app.use("/api", apiLimiter);
 // ---------------------------------------------------------------------------
 // 1. Official MongoDB Node.js Driver Setup
 // ---------------------------------------------------------------------------
@@ -431,9 +452,17 @@ app.post("/api/account/become-seller", requireAuth, async (req, res) => {
 });
 
 // Place Order with Conditional Atomic Stock Decrement (FR-14 & FR-24)
-app.post("/api/orders", requireAuth, async (req, res) => {
+app.post("/api/orders", requireAuth, checkoutLimiter, async (req, res) => {
   const database = await connectToMongoDB();
+
   const customer = req.user;
+  if (!customer.emailVerified) {
+    return res.status(403).json({
+      success: false,
+      message: "Please verify your email address before placing an order.",
+    });
+  }
+
   const {
     cartItems = [],
     shippingAddress,
@@ -902,10 +931,12 @@ app.post(
     const vendor = await database
       .collection("vendors")
       .findOne({ id: req.user.vendorId });
-    if (!vendor)
-      return res
-        .status(403)
-        .json({ success: false, message: "Vendor not found." });
+    if (!vendor || vendor.status !== "approved") {
+      return res.status(403).json({
+        success: false,
+        message: "Your seller shop is suspended or not approved.",
+      });
+    }
 
     const cat = await database
       .collection("categories")
@@ -945,6 +976,16 @@ app.patch(
   requireRole("vendor"),
   async (req, res) => {
     const database = await connectToMongoDB();
+    const vendor = await database
+      .collection("vendors")
+      .findOne({ id: req.user.vendorId });
+    if (!vendor || vendor.status !== "approved") {
+      return res.status(403).json({
+        success: false,
+        message: "Your seller shop is suspended or not approved.",
+      });
+    }
+
     const cat = await database
       .collection("categories")
       .findOne({ slug: req.body.categorySlug });
@@ -1014,9 +1055,17 @@ app.patch(
       },
     );
 
+    await logAdminAudit(
+      database,
+      `${req.user.name} (Vendor)`,
+      `Updated Sub-Order Status -> ${nextStatus}`,
+      order.id,
+    );
+
     res.json({ success: true });
   },
 );
+
 // ---------------------------------------------------------------------------
 // 6. Admin Governance Routes (Protected by requireRole("admin"))
 // ---------------------------------------------------------------------------
@@ -1194,20 +1243,18 @@ app.patch(
   async (req, res) => {
     const database = await connectToMongoDB();
     const { status, commissionRate } = req.body;
-    await database
-      .collection("vendors")
-      .updateOne(
-        { id: req.params.vendorId },
-        {
-          $set: {
-            status,
-            commissionRate: Math.min(
-              50,
-              Math.max(0, Number(commissionRate) || 10),
-            ),
-          },
+    await database.collection("vendors").updateOne(
+      { id: req.params.vendorId },
+      {
+        $set: {
+          status,
+          commissionRate: Math.min(
+            50,
+            Math.max(0, Number(commissionRate) || 10),
+          ),
         },
-      );
+      },
+    );
     await logAdminAudit(
       database,
       req.user.name,
