@@ -1,6 +1,8 @@
 import "dotenv/config";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
+import { Resend } from "resend";
+import { v2 as cloudinary } from "cloudinary";
 import express from "express";
 import cors from "cors";
 import { MongoClient, ServerApiVersion } from "mongodb";
@@ -50,6 +52,341 @@ const client = new MongoClient(MONGODB_URI, {
 });
 
 let db;
+const resend = process.env.RESEND_API_KEY
+  ? new Resend(process.env.RESEND_API_KEY)
+  : null;
+
+if (process.env.CLOUDINARY_CLOUD_NAME) {
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET,
+  });
+}
+
+async function createNotificationAndEmail(
+  database,
+  { userId, email, title, message },
+) {
+  if (userId) {
+    await database.collection("notifications").insertOne({
+      id: `notif-${Date.now()}-${Math.floor(Math.random() * 100)}`,
+      userId,
+      title,
+      message,
+      read: false,
+      createdAt: new Date().toISOString(),
+    });
+  }
+  if (resend && email) {
+    await resend.emails
+      .send({
+        from: process.env.EMAIL_FROM || "Vendora <onboarding@resend.dev>",
+        to: email,
+        subject: title,
+        html: `<div style="font-family:sans-serif;padding:16px"><h2>${title}</h2><p>${message}</p></div>`,
+      })
+      .catch(() => {});
+  }
+}
+// ---------------------------------------------------------------------------
+// 7. Phase B6: Cloud Image Upload (FR-32), Dynamic Policies, Notifications,
+//    Vendor Product Archive & Payouts, and Advanced Admin Tools
+// ---------------------------------------------------------------------------
+
+// Cloud Image Upload (Cloudinary + 5MB/MIME enforcement per FR-32)
+app.post("/api/upload", requireAuth, async (req, res) => {
+  try {
+    const { dataUrl, fileName = "product" } = req.body;
+    if (!dataUrl || typeof dataUrl !== "string") {
+      return res
+        .status(400)
+        .json({ success: false, message: "No image data provided." });
+    }
+
+    const mimeMatch = dataUrl.match(/^data:(image\/(jpeg|png|webp));base64,/);
+    if (!mimeMatch) {
+      return res
+        .status(400)
+        .json({
+          success: false,
+          message: "Only JPG, PNG, and WebP formats are supported.",
+        });
+    }
+
+    const approxBytes = Math.ceil((dataUrl.length * 3) / 4);
+    if (approxBytes > 5 * 1024 * 1024) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Image exceeds 5 MB limit." });
+    }
+
+    if (process.env.CLOUDINARY_CLOUD_NAME) {
+      const uploaded = await cloudinary.uploader.upload(dataUrl, {
+        folder: "vendora-products",
+        public_id: `${slugify(fileName)}-${Date.now()}`,
+      });
+      return res.json({ success: true, url: uploaded.secure_url });
+    }
+
+    // Fallback when Cloudinary keys aren't set yet
+    return res.json({ success: true, url: dataUrl });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// Public Policies & Tax Config Reader
+app.get("/api/policies/:slug", async (req, res) => {
+  const database = await connectToMongoDB();
+  const settings =
+    (await database.collection("settings").findOne({ id: "global" })) || {};
+  const policies = settings.policies || {};
+  res.json({
+    slug: req.params.slug,
+    content: policies[req.params.slug] || "",
+    taxRate: settings.taxRate || 0,
+  });
+});
+
+// Mark Notifications Read
+app.patch(
+  "/api/account/notifications/read-all",
+  requireAuth,
+  async (req, res) => {
+    const database = await connectToMongoDB();
+    await database
+      .collection("notifications")
+      .updateMany({ userId: req.user.id }, { $set: { read: true } });
+    res.json({ success: true });
+  },
+);
+
+// Vendor: Archive / Restore Product (Soft Delete)
+app.patch(
+  "/api/vendor/products/:productId/archive",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    const database = await connectToMongoDB();
+    const prod = await database
+      .collection("products")
+      .findOne({ id: req.params.productId, vendorId: req.user.vendorId });
+    if (!prod)
+      return res
+        .status(404)
+        .json({ success: false, message: "Product not found." });
+
+    const nextStatus = prod.status === "archived" ? "published" : "archived";
+    await database
+      .collection("products")
+      .updateOne({ id: prod.id }, { $set: { status: nextStatus } });
+    res.json({ success: true, status: nextStatus });
+  },
+);
+
+// Vendor: Request Payout & View Payout History
+app.get(
+  "/api/vendor/payouts",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    const database = await connectToMongoDB();
+    const payouts = await database
+      .collection("payouts")
+      .find({ vendorId: req.user.vendorId })
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json(payouts);
+  },
+);
+
+app.post(
+  "/api/vendor/payouts",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    const database = await connectToMongoDB();
+    const amount = Number(req.body.amount);
+    if (!amount || amount <= 0) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Enter a valid payout amount." });
+    }
+
+    const payout = {
+      id: `pay-${Date.now()}`,
+      vendorId: req.user.vendorId,
+      amount,
+      method: req.body.method || "Stripe Connect / Bank Transfer",
+      status: "Completed",
+      createdAt: new Date().toISOString(),
+    };
+
+    await database.collection("payouts").insertOne(payout);
+    await createNotificationAndEmail(database, {
+      userId: req.user.id,
+      email: req.user.email,
+      title: "Payout Processed",
+      message: `Your payout request of $${amount.toFixed(2)} via ${payout.method} has been recorded.`,
+    });
+
+    res.json({ success: true, payout });
+  },
+);
+
+// Admin: Edit Existing Category (Name + Subcategories)
+app.patch(
+  "/api/admin/categories/:categoryId",
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+    const database = await connectToMongoDB();
+    const { name, subCategoriesRaw } = req.body;
+    const subCategories = String(subCategoriesRaw || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    await database.collection("categories").updateOne(
+      { id: req.params.categoryId },
+      {
+        $set: {
+          name: String(name || "").trim(),
+          slug: slugify(name),
+          subCategories: subCategories.length ? subCategories : ["General"],
+        },
+      },
+    );
+    await logAdminAudit(database, req.user.name, "Edited Category", name);
+    res.json({ success: true });
+  },
+);
+
+// Admin: Override Order Status + Notify Customer
+app.patch(
+  "/api/admin/orders/:orderId/status",
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+    const database = await connectToMongoDB();
+    const { nextStatus } = req.body;
+    const order = await database
+      .collection("orders")
+      .findOne({ id: req.params.orderId });
+    if (!order) return res.status(404).json({ success: false });
+
+    const updatedItems = order.items.map((i) => ({
+      ...i,
+      subOrderStatus: nextStatus,
+    }));
+    await database.collection("orders").updateOne(
+      { id: order.id },
+      {
+        $set: { status: nextStatus, items: updatedItems },
+        $push: {
+          timeline: {
+            status: nextStatus,
+            note: `Status updated to ${nextStatus} by Admin`,
+            at: new Date().toISOString(),
+          },
+        },
+      },
+    );
+
+    await createNotificationAndEmail(database, {
+      userId: order.customerId,
+      email: order.customerEmail,
+      title: `Order ${order.id} Update: ${nextStatus}`,
+      message: `Your Vendora order ${order.id} is now ${nextStatus}.`,
+    });
+    await logAdminAudit(
+      database,
+      req.user.name,
+      `Admin Order Status -> ${nextStatus}`,
+      order.id,
+    );
+    res.json({ success: true });
+  },
+);
+
+// Admin: Multi-Dimension Reports (By Day, Month, Vendor, Category)
+app.get(
+  "/api/admin/reports/breakdown",
+  requireAuth,
+  requireRole("admin"),
+  async (_req, res) => {
+    const database = await connectToMongoDB();
+    const [orders, products] = await Promise.all([
+      database
+        .collection("orders")
+        .find({ status: { $nin: ["Cancelled", "Refunded"] } })
+        .toArray(),
+      database.collection("products").find({}).toArray(),
+    ]);
+
+    const prodCategoryMap = new Map(products.map((p) => [p.id, p.category]));
+    const byDay = {};
+    const byMonth = {};
+    const byVendor = {};
+    const byCategory = {};
+
+    for (const o of orders) {
+      const dayKey = o.createdAt.slice(0, 10);
+      const monthKey = o.createdAt.slice(0, 7);
+      byDay[dayKey] = (byDay[dayKey] || 0) + o.total;
+      byMonth[monthKey] = (byMonth[monthKey] || 0) + o.total;
+
+      for (const item of o.items) {
+        const lineTotal = item.price * item.quantity;
+        byVendor[item.vendorName] =
+          (byVendor[item.vendorName] || 0) + lineTotal;
+        const catName = prodCategoryMap.get(item.productId) || "Other";
+        byCategory[catName] = (byCategory[catName] || 0) + lineTotal;
+      }
+    }
+
+    const toList = (obj) =>
+      Object.entries(obj)
+        .map(([label, value]) => ({ label, value: Number(value.toFixed(2)) }))
+        .sort((a, b) => b.value - a.value);
+
+    res.json({
+      byDay: toList(byDay),
+      byMonth: toList(byMonth),
+      byVendor: toList(byVendor),
+      byCategory: toList(byCategory),
+    });
+  },
+);
+
+// Admin: Update Tax Rate & Storefront Policies
+app.patch(
+  "/api/admin/settings/policies",
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+    const database = await connectToMongoDB();
+    const { taxRate = 0, policies = {} } = req.body;
+    await database.collection("settings").updateOne(
+      { id: "global" },
+      {
+        $set: {
+          taxRate: Math.max(0, Number(taxRate) || 0),
+          policies,
+        },
+      },
+      { upsert: true },
+    );
+    await logAdminAudit(
+      database,
+      req.user.name,
+      "Updated Tax & Policies",
+      `Tax: ${taxRate}%`,
+    );
+    res.json({ success: true });
+  },
+);
 
 export async function connectToMongoDB() {
   if (db) return db;
