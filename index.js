@@ -8,6 +8,7 @@ import cors from "cors";
 import { MongoClient, ServerApiVersion } from "mongodb";
 
 const app = express();
+app.set("trust proxy", 1);
 const PORT = process.env.PORT || 5000;
 const NEXT_APP_URL = process.env.NEXT_APP_URL || "http://localhost:3000";
 const INTERNAL_API_SECRET = process.env.INTERNAL_API_SECRET || "";
@@ -106,12 +107,10 @@ app.post("/api/upload", requireAuth, async (req, res) => {
 
     const mimeMatch = dataUrl.match(/^data:(image\/(jpeg|png|webp));base64,/);
     if (!mimeMatch) {
-      return res
-        .status(400)
-        .json({
-          success: false,
-          message: "Only JPG, PNG, and WebP formats are supported.",
-        });
+      return res.status(400).json({
+        success: false,
+        message: "Only JPG, PNG, and WebP formats are supported.",
+      });
     }
 
     const approxBytes = Math.ceil((dataUrl.length * 3) / 4);
@@ -819,6 +818,7 @@ app.post("/api/orders", requireAuth, checkoutLimiter, async (req, res) => {
     INSIDE_DHAKA: 2,
     OUTSIDE_DHAKA: 5,
     FREE_DELIVERY_THRESHOLD: 50,
+    taxRate: 0,
   };
 
   const verifiedItems = [];
@@ -901,7 +901,12 @@ app.post("/api/orders", requireAuth, checkoutLimiter, async (req, res) => {
           ? settings.OUTSIDE_DHAKA
           : settings.INSIDE_DHAKA;
 
-    const total = Number((discountedSubtotal + deliveryFee).toFixed(2));
+    const taxRate = Number(settings.taxRate) || 0;
+    const taxAmount = Number(((discountedSubtotal * taxRate) / 100).toFixed(2));
+    const total = Number(
+      (discountedSubtotal + deliveryFee + taxAmount).toFixed(2),
+    );
+
     const orderId = `ORD-2026-${Math.floor(1000 + Math.random() * 9000)}`;
     const isCOD = paymentMethod === "COD";
 
@@ -917,6 +922,8 @@ app.post("/api/orders", requireAuth, checkoutLimiter, async (req, res) => {
       subtotal,
       discount,
       deliveryFee,
+      taxRate,
+      taxAmount,
       total,
       couponCode: appliedCoupon ? appliedCoupon.code : null,
       items: verifiedItems,
@@ -1543,8 +1550,8 @@ app.post(
         contactEmail: appDoc.applicantEmail,
         contactPhone: appDoc.contactPhone,
         description: appDoc.description,
-        banner: "https://unsplash.com",
-        logo: "https://unsplash.com",
+        banner: "",
+        logo: "",
         joinedAt: new Date().toISOString().slice(0, 10),
       });
 
@@ -1857,6 +1864,89 @@ app.patch(
     res.json({ success: true });
   },
 );
+// Customer: Update Profile (Name & Phone) in Better Auth 'user' collection
+app.patch("/api/account/profile", requireAuth, async (req, res) => {
+  const database = await connectToMongoDB();
+  const name = String(req.body.name || "").trim();
+  const phone = String(req.body.phone || "").trim();
+
+  if (name.length < 2) {
+    return res
+      .status(400)
+      .json({ success: false, message: "Name must be at least 2 characters." });
+  }
+
+  await database
+    .collection("user")
+    .updateOne({ email: req.user.email }, { $set: { name, phone } });
+
+  res.json({ success: true });
+});
+
+// Vendor: Update Shop Profile in 'vendors' collection
+app.patch(
+  "/api/vendor/settings",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    const database = await connectToMongoDB();
+    const { name, location, contactPhone, description } = req.body;
+
+    if (!name?.trim()) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Shop name is required." });
+    }
+
+    await database.collection("vendors").updateOne(
+      { id: req.user.vendorId },
+      {
+        $set: {
+          name: name.trim(),
+          slug: slugify(name),
+          location: String(location || "").trim(),
+          contactPhone: String(contactPhone || "").trim(),
+          description: String(description || "").trim(),
+        },
+      },
+    );
+
+    res.json({ success: true });
+  },
+);
+
+// Public: Save Contact Support Inquiry + Notify via Resend
+app.post("/api/contact", async (req, res) => {
+  const database = await connectToMongoDB();
+  const { name, email, message } = req.body;
+
+  if (!name?.trim() || !email?.trim() || !message?.trim()) {
+    return res
+      .status(400)
+      .json({ success: false, message: "All fields are required." });
+  }
+
+  await database.collection("contactMessages").insertOne({
+    id: `msg-${Date.now()}`,
+    name: name.trim(),
+    email: email.trim(),
+    message: message.trim(),
+    createdAt: new Date().toISOString(),
+  });
+
+  const settings = await database
+    .collection("settings")
+    .findOne({ id: "global" });
+  if (settings?.supportEmail) {
+    await createNotificationAndEmail(database, {
+      email: settings.supportEmail,
+      title: `New Support Inquiry from ${name.trim()}`,
+      message: `From: ${email.trim()}\n\n${message.trim()}`,
+    });
+  }
+
+  res.json({ success: true });
+});
 
 // ---------------------------------------------------------------------------
 // 7. Start Server & Graceful Shutdown
